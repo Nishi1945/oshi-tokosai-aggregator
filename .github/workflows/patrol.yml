@@ -22,6 +22,18 @@ on:
         options:
           - 'false'
           - 'true'
+      full_scan:
+        description: 'Full scan (24時間制限を外してイベント開始まで最大1000件遡る)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: read
+  actions: write
 
 concurrency:
   group: oshi-tokosai-event-patrol
@@ -33,10 +45,10 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -50,6 +62,8 @@ jobs:
           SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
           GUILD_ID: ${{ secrets.GUILD_ID }}
           TARGET_CHANNEL_ID: ${{ secrets.TARGET_CHANNEL_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_FILENAME: patrol.yml
         run: |
           ARGS=""
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
@@ -57,5 +71,8 @@ jobs:
           fi
           if [ "${{ github.event.inputs.test_mode }}" = "true" ]; then
             ARGS="$ARGS --test"
+          fi
+          if [ "${{ github.event.inputs.full_scan }}" = "true" ]; then
+            ARGS="$ARGS --full-scan"
           fi
           python patrol.py $ARGS
