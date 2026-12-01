@@ -73,8 +73,23 @@ def load_google_access_token() -> str:
         creds = service_account.Credentials.from_service_account_file(
             str(sa_path), scopes=SHEETS_SCOPES
         )
-    creds.refresh(Request())
-    return creds.token
+    for attempt in range(1, 4):
+        try:
+            creds.refresh(Request())
+            return creds.token
+        except Exception as exc:
+            if attempt < 3:
+                wait_sec = 2.0 * attempt
+                logger.warning(
+                    "Google 認証トークン取得で一時エラー (%s)。%.1f秒後にリトライします (%d/3)...",
+                    exc,
+                    wait_sec,
+                    attempt,
+                )
+                time.sleep(wait_sec)
+                continue
+            raise
+    raise RuntimeError("Google 認証トークン取得に失敗しました。")
 
 
 def http_json_request(
@@ -169,11 +184,11 @@ def sheets_load_registered_records(
     recorded_msg_ids: set[str] = set()
     for row in data.get("values", []):
         if row:
-            uid = str(row[0]).lstrip("'").strip()
+            uid = str(row[0]).strip().lstrip("'").strip()
             if uid:
                 registered_user_ids.add(uid)
         if len(row) >= 5:
-            mid = str(row[4]).lstrip("'").strip()
+            mid = str(row[4]).strip().lstrip("'").strip()
             if mid:
                 recorded_msg_ids.add(mid)
     return registered_user_ids, recorded_msg_ids
@@ -279,7 +294,13 @@ def discord_add_gift_reaction(bot_token: str, channel_id: str, message_id: str) 
         "Authorization": f"Bot {bot_token}",
         "User-Agent": DISCORD_USER_AGENT,
     }
-    status, text = http_json_request("PUT", url, headers)
+    try:
+        status, text = http_json_request("PUT", url, headers)
+    except Exception as exc:
+        logger.warning(
+            "リアクション付与通信エラー (message_id=%s): %s", message_id, exc
+        )
+        return False
     if status in (200, 204):
         return True
     logger.warning(
