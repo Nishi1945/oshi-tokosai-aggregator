@@ -83,6 +83,7 @@ def http_json_request(
     headers: dict[str, str],
     body: dict | None = None,
     max_retries: int = 3,
+    retry_on_ambiguous: bool = True,
 ) -> tuple[int, str]:
     if body is not None:
         data: bytes | None = json.dumps(body).encode("utf-8")
@@ -124,7 +125,7 @@ def http_json_request(
                 )
                 time.sleep(wait_sec)
                 continue
-            if e.code in (500, 502, 503, 504) and attempt < max_retries:
+            if retry_on_ambiguous and e.code in (500, 502, 503, 504) and attempt < max_retries:
                 wait_sec = 2.0 * attempt
                 logger.warning(
                     "一時的なサーバーエラー (%d) を受信。%.1f秒待機してリトライします (%d/%d)...",
@@ -137,7 +138,7 @@ def http_json_request(
                 continue
             return e.code, err_body
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            if attempt < max_retries:
+            if retry_on_ambiguous and attempt < max_retries:
                 wait_sec = 2.0 * attempt
                 logger.warning(
                     "一時的な通信エラー (%s) を受信。%.1f秒待機してリトライします (%d/%d)...",
@@ -189,11 +190,13 @@ def sheets_append_participant(
         f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/"
         f"{encoded_range}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS"
     )
+    # POST :append は非冪等なため、5xx/タイムアウト時は二重書き込み防止のためリトライしない
     status, text = http_json_request(
         "POST",
         url,
         {"Authorization": f"Bearer {access_token}"},
         body={"values": [row_values]},
+        retry_on_ambiguous=False,
     )
     if status != 200:
         raise RuntimeError(f"スプレッドシート書き込みエラー ({status}): {text}")
@@ -377,6 +380,7 @@ def run_patrol(test_mode: bool, dry_run: bool, full_scan: bool) -> None:
 
     added_count = 0
     healed_count = 0
+    failed_reactions = 0
 
     if messages:
         # 古い順（投稿順）に並び替えて判定
@@ -401,6 +405,8 @@ def run_patrol(test_mode: bool, dry_run: bool, full_scan: bool) -> None:
                                 message_id,
                             )
                             healed_count += 1
+                        else:
+                            failed_reactions += 1
                         time.sleep(0.5)
                 continue
 
@@ -467,20 +473,29 @@ def run_patrol(test_mode: bool, dry_run: bool, full_scan: bool) -> None:
             registered_user_ids.add(user_id)
             recorded_msg_ids.add(message_id)
 
-            discord_add_gift_reaction(bot_token, channel_id, message_id)
+            if not discord_add_gift_reaction(bot_token, channel_id, message_id):
+                failed_reactions += 1
             logger.info("✅ 新規参加者を記録しました: %s (%s)", display_name, user_id)
             added_count += 1
             time.sleep(0.5)
 
     logger.info(
-        "パトロール完了: 新規記録 %d 件 / リアクション補完 %d 件",
+        "パトロール完了: 新規記録 %d 件 / リアクション補完 %d 件 / リアクション失敗 %d 件",
         added_count,
         healed_count,
+        failed_reactions,
     )
 
     # イベント終了＋猶予時間（12/27 00:10 JST）を過ぎていたら最終集計完了後に自動停止
+    # リアクション失敗が残っている場合は最大1時間まで自動停止を見送り、次回補完させる
     if not test_mode and not dry_run and now_jst > AUTO_STOP:
-        github_disable_workflow()
+        if failed_reactions > 0 and now_jst <= AUTO_STOP + timedelta(hours=1):
+            logger.warning(
+                "リアクション未完了 (%d 件) があるため、ワークフロー自動停止を次回パトロールへ見送ります。",
+                failed_reactions,
+            )
+        else:
+            github_disable_workflow()
 
 
 def main() -> None:
