@@ -84,7 +84,14 @@ def http_json_request(
     body: dict | None = None,
     max_retries: int = 3,
 ) -> tuple[int, str]:
-    data = json.dumps(body).encode("utf-8") if body is not None else None
+    if body is not None:
+        data: bytes | None = json.dumps(body).encode("utf-8")
+    elif method.upper() in ("PUT", "POST", "PATCH"):
+        # 空ボディの PUT/POST/PATCH でも Content-Length: 0 を明示送信（411回避）
+        data = b""
+    else:
+        data = None
+
     req_headers = dict(headers)
     if body is not None:
         req_headers.setdefault("Content-Type", "application/json")
@@ -117,7 +124,31 @@ def http_json_request(
                 )
                 time.sleep(wait_sec)
                 continue
+            if e.code in (500, 502, 503, 504) and attempt < max_retries:
+                wait_sec = 2.0 * attempt
+                logger.warning(
+                    "一時的なサーバーエラー (%d) を受信。%.1f秒待機してリトライします (%d/%d)...",
+                    e.code,
+                    wait_sec,
+                    attempt,
+                    max_retries,
+                )
+                time.sleep(wait_sec)
+                continue
             return e.code, err_body
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if attempt < max_retries:
+                wait_sec = 2.0 * attempt
+                logger.warning(
+                    "一時的な通信エラー (%s) を受信。%.1f秒待機してリトライします (%d/%d)...",
+                    e,
+                    wait_sec,
+                    attempt,
+                    max_retries,
+                )
+                time.sleep(wait_sec)
+                continue
+            raise
     raise RuntimeError(f"リトライ上限超過: {method} {url}")
 
 
@@ -153,7 +184,7 @@ def sheets_append_participant(
     sheet_name: str,
     row_values: list[str],
 ) -> None:
-    encoded_range = urllib.parse.quote(f"'{sheet_name}'!A1")
+    encoded_range = urllib.parse.quote(f"'{sheet_name}'!A1:F1")
     url = (
         f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/"
         f"{encoded_range}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS"
@@ -416,6 +447,7 @@ def run_patrol(test_mode: bool, dry_run: bool, full_scan: bool) -> None:
                 registered_user_ids.add(user_id)
                 recorded_msg_ids.add(message_id)
                 added_count += 1
+                time.sleep(0.3)
                 continue
 
             # 先にスプレッドシートへ記録し、成功してからリアクションを付与
