@@ -29,10 +29,22 @@ AUTO_STOP = EVENT_END + timedelta(minutes=10)
 PROD_SHEET_NAME = "本番_参加者一覧"
 TEST_SHEET_NAME = "テスト_参加者一覧"
 
-VALID_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+# iPhone写真 (.heic/.heif) や .avif/.bmp も含めて画像判定
+VALID_IMAGE_EXTS = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".heic",
+    ".heif",
+    ".avif",
+    ".bmp",
+)
 TAG_REGEX = re.compile(r"[#＃]推し投稿祭", re.IGNORECASE)
 REACTION_EMOJI = "🎁"
 MAX_FETCH_PAGES = 10
+LOOKBACK_HOURS = 24  # 通常パトロール時の遡り上限（最低100件は常に取得）
 
 DISCORD_USER_AGENT = "DiscordBot (https://discord.com, 1.0)"
 SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -109,10 +121,11 @@ def http_json_request(
     raise RuntimeError(f"リトライ上限超過: {method} {url}")
 
 
-def sheets_load_registered_users(
+def sheets_load_registered_records(
     access_token: str, spreadsheet_id: str, sheet_name: str
-) -> set[str]:
-    encoded_range = urllib.parse.quote(f"'{sheet_name}'!A2:A")
+) -> tuple[set[str], set[str]]:
+    """シートのA列(user_id)とE列(message_id)を読み込む"""
+    encoded_range = urllib.parse.quote(f"'{sheet_name}'!A2:E")
     url = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{encoded_range}"
     status, text = http_json_request(
         "GET", url, {"Authorization": f"Bearer {access_token}"}
@@ -120,13 +133,18 @@ def sheets_load_registered_users(
     if status != 200:
         raise RuntimeError(f"スプレッドシート読み込みエラー ({status}): {text}")
     data = json.loads(text)
-    registered: set[str] = set()
+    registered_user_ids: set[str] = set()
+    recorded_msg_ids: set[str] = set()
     for row in data.get("values", []):
         if row:
             uid = str(row[0]).lstrip("'").strip()
             if uid:
-                registered.add(uid)
-    return registered
+                registered_user_ids.add(uid)
+        if len(row) >= 5:
+            mid = str(row[4]).lstrip("'").strip()
+            if mid:
+                recorded_msg_ids.add(mid)
+    return registered_user_ids, recorded_msg_ids
 
 
 def sheets_append_participant(
@@ -151,7 +169,11 @@ def sheets_append_participant(
 
 
 def discord_fetch_messages(
-    bot_token: str, channel_id: str, is_test_mode: bool
+    bot_token: str,
+    channel_id: str,
+    is_test_mode: bool,
+    now_jst: datetime,
+    full_scan: bool = False,
 ) -> list[dict]:
     headers = {
         "Authorization": f"Bot {bot_token}",
@@ -160,6 +182,7 @@ def discord_fetch_messages(
     all_messages: list[dict] = []
     before_id: str | None = None
     max_pages = 1 if is_test_mode else MAX_FETCH_PAGES
+    lookback_cutoff = now_jst - timedelta(hours=LOOKBACK_HOURS)
 
     for page in range(max_pages):
         url = f"https://discord.com/api/v10/channels/{channel_id}/messages?limit=100"
@@ -181,13 +204,38 @@ def discord_fetch_messages(
         if oldest_ts < EVENT_START:
             break
 
+        # 通常パトロールは最低1ページ(100件)取得したうえで、24時間より前なら打ち切り
+        if not full_scan and oldest_ts < lookback_cutoff:
+            break
+
         before_id = str(batch[-1]["id"])
         time.sleep(0.3)
 
     return all_messages
 
 
-def discord_add_gift_reaction(bot_token: str, channel_id: str, message_id: str) -> None:
+def discord_fetch_member_nick(
+    bot_token: str, guild_id: str, user_id: str
+) -> str | None:
+    """サーバー専用ニックネームを取得（取得失敗や未設定時は None）"""
+    url = f"https://discord.com/api/v10/guilds/{guild_id}/members/{user_id}"
+    headers = {
+        "Authorization": f"Bot {bot_token}",
+        "User-Agent": DISCORD_USER_AGENT,
+    }
+    try:
+        status, text = http_json_request("GET", url, headers, max_retries=2)
+        if status == 200:
+            data = json.loads(text)
+            nick = data.get("nick")
+            if isinstance(nick, str) and nick.strip():
+                return nick.strip()
+    except Exception as exc:
+        logger.debug("サーバーニックネーム取得をスキップ (%s): %s", user_id, exc)
+    return None
+
+
+def discord_add_gift_reaction(bot_token: str, channel_id: str, message_id: str) -> bool:
     emoji_encoded = urllib.parse.quote(REACTION_EMOJI)
     url = (
         f"https://discord.com/api/v10/channels/{channel_id}/messages/"
@@ -198,12 +246,45 @@ def discord_add_gift_reaction(bot_token: str, channel_id: str, message_id: str) 
         "User-Agent": DISCORD_USER_AGENT,
     }
     status, text = http_json_request("PUT", url, headers)
-    if status not in (200, 204):
+    if status in (200, 204):
+        return True
+    logger.warning(
+        "リアクション付与エラー (message_id=%s, status=%s): %s",
+        message_id,
+        status,
+        text[:300],
+    )
+    return False
+
+
+def github_disable_workflow() -> None:
+    """イベント終了後に GitHub Actions ワークフロー自体を自動停止する"""
+    gh_token = os.getenv("GITHUB_TOKEN", "").strip()
+    gh_repo = os.getenv("GITHUB_REPOSITORY", "").strip()
+    workflow_file = os.getenv("WORKFLOW_FILENAME", "patrol.yml").strip()
+    if not (gh_token and gh_repo and workflow_file):
+        logger.info("GitHub Actions 環境外のためワークフロー自動停止をスキップします。")
+        return
+
+    url = (
+        f"https://api.github.com/repos/{gh_repo}/actions/workflows/"
+        f"{urllib.parse.quote(workflow_file)}/disable"
+    )
+    headers = {
+        "Authorization": f"Bearer {gh_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "oshi-tokosai-aggregator",
+    }
+    status, text = http_json_request("PUT", url, headers, max_retries=2)
+    if status in (200, 204):
+        logger.info(
+            "🏁 イベント期間終了のため最終集計を完了し、ワークフロー (%s) を自動停止しました。",
+            workflow_file,
+        )
+    else:
         logger.warning(
-            "リアクション付与エラー (message_id=%s, status=%s): %s",
-            message_id,
-            status,
-            text[:300],
+            "ワークフロー自動停止に失敗しました (status=%s): %s", status, text[:300]
         )
 
 
@@ -222,22 +303,27 @@ def has_valid_image(attachments: list[dict]) -> bool:
     return False
 
 
-def run_patrol(test_mode: bool, dry_run: bool) -> None:
+def has_bot_gift_reaction(msg: dict) -> bool:
+    for reaction in msg.get("reactions") or []:
+        emoji = reaction.get("emoji") or {}
+        if emoji.get("name") == REACTION_EMOJI and reaction.get("me"):
+            return True
+    return False
+
+
+def run_patrol(test_mode: bool, dry_run: bool, full_scan: bool) -> None:
     now_jst = datetime.now(JST)
     logger.info(
-        "パトロール開始 (現在時刻: %s, test_mode=%s, dry_run=%s)",
+        "パトロール開始 (現在時刻: %s, test_mode=%s, dry_run=%s, full_scan=%s)",
         now_jst.strftime("%Y-%m-%d %H:%M:%S JST"),
         test_mode,
         dry_run,
+        full_scan,
     )
 
-    if not test_mode:
-        if now_jst < EVENT_START:
-            logger.info("イベント開始前のためスキップします。")
-            return
-        if now_jst > AUTO_STOP:
-            logger.info("イベント期間＋猶予時間終了済みのためスキップします。")
-            return
+    if not test_mode and now_jst < EVENT_START:
+        logger.info("イベント開始前のためスキップします。")
+        return
 
     bot_token = get_env_required("DISCORD_BOT_TOKEN")
     guild_id = get_env_required("GUILD_ID")
@@ -245,97 +331,137 @@ def run_patrol(test_mode: bool, dry_run: bool) -> None:
     spreadsheet_id = get_env_required("SPREADSHEET_ID")
     sheet_name = TEST_SHEET_NAME if test_mode else PROD_SHEET_NAME
 
-    # 1. Google Sheets 認証 & 登録済みユーザーID読み込み
+    # 1. Google Sheets 認証 & 登録済みユーザーID・メッセージID読み込み
     access_token = load_google_access_token()
-    registered_user_ids = sheets_load_registered_users(
+    registered_user_ids, recorded_msg_ids = sheets_load_registered_records(
         access_token, spreadsheet_id, sheet_name
     )
     logger.info("シート '%s' の既存登録者数: %d 件", sheet_name, len(registered_user_ids))
 
     # 2. Discord メッセージ取得
-    messages = discord_fetch_messages(bot_token, channel_id, test_mode)
+    messages = discord_fetch_messages(
+        bot_token, channel_id, test_mode, now_jst, full_scan=full_scan
+    )
     logger.info("Discord から %d 件のメッセージを取得しました。", len(messages))
-    if not messages:
-        return
-
-    # 古い順（投稿順）に並び替えて判定
-    messages.reverse()
 
     added_count = 0
-    for msg in messages:
-        author = msg.get("author") or {}
-        if not author or author.get("bot"):
-            continue
+    healed_count = 0
 
-        created_jst = parse_discord_timestamp(msg["timestamp"])
-        if not test_mode and not (EVENT_START <= created_jst <= EVENT_END):
-            continue
+    if messages:
+        # 古い順（投稿順）に並び替えて判定
+        messages.reverse()
 
-        content = msg.get("content") or ""
-        if not TAG_REGEX.search(content):
-            continue
+        for msg in messages:
+            message_id = str(msg["id"])
 
-        if not has_valid_image(msg.get("attachments") or []):
-            continue
+            # シートに記録済みだが🎁リアクションが付いていない場合は自動補完
+            if message_id in recorded_msg_ids:
+                if not has_bot_gift_reaction(msg):
+                    if dry_run:
+                        logger.info(
+                            "[DRY RUN] 未付与の🎁リアクション補完対象: msg=%s",
+                            message_id,
+                        )
+                        healed_count += 1
+                    else:
+                        if discord_add_gift_reaction(bot_token, channel_id, message_id):
+                            logger.info(
+                                "🔧 未付与だった🎁リアクションを補完しました: msg=%s",
+                                message_id,
+                            )
+                            healed_count += 1
+                        time.sleep(0.5)
+                continue
 
-        user_id = str(author["id"])
-        if user_id in registered_user_ids:
-            continue
+            author = msg.get("author") or {}
+            if not author or author.get("bot"):
+                continue
 
-        username = author.get("username") or ""
-        display_name = (
-            (msg.get("member") or {}).get("nick")
-            or author.get("global_name")
-            or username
-        )
-        posted_at_jst_str = created_jst.strftime("%Y-%m-%d %H:%M:%S")
-        message_id = str(msg["id"])
-        message_url = (
-            f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
-        )
+            created_jst = parse_discord_timestamp(msg["timestamp"])
+            if not test_mode and not (EVENT_START <= created_jst <= EVENT_END):
+                continue
 
-        if dry_run:
-            logger.info(
-                "[DRY RUN] 新規対象投稿を検知: %s (%s) @ %s msg=%s",
-                display_name,
-                user_id,
-                posted_at_jst_str,
-                message_id,
+            content = msg.get("content") or ""
+            if not TAG_REGEX.search(content):
+                continue
+
+            if not has_valid_image(msg.get("attachments") or []):
+                continue
+
+            user_id = str(author["id"])
+            if user_id in registered_user_ids:
+                continue
+
+            username = author.get("username") or ""
+            member_nick = discord_fetch_member_nick(bot_token, guild_id, user_id)
+            display_name = (
+                member_nick
+                or (msg.get("member") or {}).get("nick")
+                or author.get("global_name")
+                or username
+            )
+            posted_at_jst_str = created_jst.strftime("%Y-%m-%d %H:%M:%S")
+            message_url = (
+                f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
+            )
+
+            if dry_run:
+                logger.info(
+                    "[DRY RUN] 新規対象投稿を検知: %s (%s) @ %s msg=%s",
+                    display_name,
+                    user_id,
+                    posted_at_jst_str,
+                    message_id,
+                )
+                registered_user_ids.add(user_id)
+                recorded_msg_ids.add(message_id)
+                added_count += 1
+                continue
+
+            # 先にスプレッドシートへ記録し、成功してからリアクションを付与
+            sheets_append_participant(
+                access_token,
+                spreadsheet_id,
+                sheet_name,
+                [
+                    user_id,
+                    username,
+                    display_name,
+                    posted_at_jst_str,
+                    message_id,
+                    message_url,
+                ],
             )
             registered_user_ids.add(user_id)
+            recorded_msg_ids.add(message_id)
+
+            discord_add_gift_reaction(bot_token, channel_id, message_id)
+            logger.info("✅ 新規参加者を記録しました: %s (%s)", display_name, user_id)
             added_count += 1
-            continue
+            time.sleep(0.5)
 
-        # 先にスプレッドシートへ記録し、成功してからリアクションを付与
-        sheets_append_participant(
-            access_token,
-            spreadsheet_id,
-            sheet_name,
-            [
-                user_id,
-                username,
-                display_name,
-                posted_at_jst_str,
-                message_id,
-                message_url,
-            ],
-        )
-        registered_user_ids.add(user_id)
+    logger.info(
+        "パトロール完了: 新規記録 %d 件 / リアクション補完 %d 件",
+        added_count,
+        healed_count,
+    )
 
-        discord_add_gift_reaction(bot_token, channel_id, message_id)
-        logger.info("✅ 新規参加者を記録しました: %s (%s)", display_name, user_id)
-        added_count += 1
-        time.sleep(0.5)
-
-    logger.info("パトロール完了: 新規記録 %d 件", added_count)
+    # イベント終了＋猶予時間（12/27 00:10 JST）を過ぎていたら最終集計完了後に自動停止
+    if not test_mode and not dry_run and now_jst > AUTO_STOP:
+        github_disable_workflow()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="推し投稿祭 クラウド自動集計パトロール")
     parser.add_argument("--test", action="store_true", help="テストシート対象・期間制限なし")
     parser.add_argument("--dry-run", action="store_true", help="書き込み・リアクションせず検知のみ")
+    parser.add_argument(
+        "--full-scan",
+        action="store_true",
+        help="24時間打ち切りを使わずイベント開始まで最大1000件遡って全件スキャン",
+    )
     args = parser.parse_args()
-    run_patrol(test_mode=args.test, dry_run=args.dry_run)
+    run_patrol(test_mode=args.test, dry_run=args.dry_run, full_scan=args.full_scan)
 
 
 if __name__ == "__main__":
