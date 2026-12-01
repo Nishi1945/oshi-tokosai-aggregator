@@ -1,9 +1,7 @@
 name: Event Patrol (Oshi Tokosai)
 
 on:
-  schedule:
-    # 5分おきに24時間自動実行 (UTC)
-    - cron: '*/5 * * * *'
+  # GAS の 5 分トリガーから workflow_dispatch で定期起動（手動実行も可）
   workflow_dispatch:
     inputs:
       dry_run:
